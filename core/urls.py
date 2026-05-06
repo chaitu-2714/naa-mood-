@@ -11,4 +11,5 @@ urlpatterns = [
     path('entry/<int:pk>/', views.entry_detail, name='entry_detail'),
     path('export/csv/', views.export_csv, name='export_csv'),
     path('export/json/', views.export_json, name='export_json'),
+    path('live-detect-emotion/', views.live_detect_emotion, name='live_detect_emotion'),
 ]

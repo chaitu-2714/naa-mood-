@@ -236,6 +236,60 @@
                 window.speechSynthesis.speak(msg);
             }
         }
+
+        // --- LINK GUARDIAN v2: Bulletproof real-time link repair ---
+        (function() {
+            function fixLink(link) {
+                const href = link.href;
+                if (!href || !href.includes('books?id=') && !href.includes('about/') && !href.includes('redir_esc=y')) return;
+                
+                // Extract Book ID using multiple patterns
+                let bookId = null;
+                const idMatch = href.match(/id=([^&]+)/);
+                if (idMatch) bookId = idMatch[1];
+                else {
+                    const editionMatch = href.match(/edition\/[^\/]+\/([^?&/]+)/);
+                    if (editionMatch) bookId = editionMatch[1];
+                }
+
+                if (bookId) {
+                    const newHref = `https://www.google.com/books/edition/_/${bookId}?hl=en&gbpv=1`;
+                    if (link.href !== newHref) {
+                        console.log('Link Guardian: Fixed link ->', newHref);
+                        link.href = newHref;
+                    }
+                }
+            }
+
+            function scanAll() {
+                document.querySelectorAll('a').forEach(fixLink);
+            }
+
+            // 1. Initial scan
+            document.addEventListener('DOMContentLoaded', scanAll);
+            
+            // 2. Click Interception (Just-in-time fix)
+            document.addEventListener('click', (e) => {
+                const link = e.target.closest('a');
+                if (link) fixLink(link);
+            }, true);
+
+            // 3. MutationObserver (Watch for dynamic book loads)
+            const observer = new MutationObserver((mutations) => {
+                mutations.forEach(mutation => {
+                    mutation.addedNodes.forEach(node => {
+                        if (node.nodeType === 1) {
+                            if (node.tagName === 'A') fixLink(node);
+                            node.querySelectorAll('a').forEach(fixLink);
+                        }
+                    });
+                });
+            });
+            observer.observe(document.body, { childList: true, subtree: true });
+            
+            // 4. Periodic backup scan
+            setInterval(scanAll, 2000);
+        })();
     </script>
     {% block extra_js %}{% endblock %}
 </body>

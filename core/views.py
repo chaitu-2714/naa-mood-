@@ -16,9 +16,21 @@ from .models import MoodEntry
 from .music_data import MUSIC_RECOMMENDATIONS
 from django.utils import timezone
 from datetime import timedelta
+from django.core.cache import cache
+from concurrent.futures import ThreadPoolExecutor
 
-# Optional: Uncomment if you have DeepFace installed
-# from deepface import DeepFace
+# --- Global AI Model Loading ---
+MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'models')
+EMOTION_MODEL_PATH = os.path.join(MODEL_DIR, 'emotion-ferplus-8.onnx')
+FACE_CASCADE = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+
+# Load the network once globally for extreme performance
+EMOTION_NET = None
+if os.path.exists(EMOTION_MODEL_PATH):
+    try:
+        EMOTION_NET = cv2.dnn.readNetFromONNX(EMOTION_MODEL_PATH)
+    except Exception as e:
+        print(f"Failed to load global emotion model: {e}")
 
 # Emotion to Diary template mapping with suggestions
 DIARY_TEMPLATES = {
@@ -120,52 +132,515 @@ DIARY_TEMPLATES = {
     }
 }
 
-def get_book_recommendations(emotion):
-    # Simplified and highly targeted queries for better API reliability
+def get_music_recommendations(emotion):
+    """Fetch mood-appropriate tracks from Deezer API."""
     mapping = {
-        'Happy': 'happiness inspiration joy',
-        'Sad': 'overcoming sadness hope resilience',
-        'Angry': 'calm inner peace mindfulness',
-        'Surprised': 'mystery adventure wonder',
-        'Fear': 'courage strength overcoming fear',
-        'Neutral': 'philosophy meditation zen'
+        'Happy': 'happy feel good upbeat',
+        'Sad': 'melancholic sad soothing',
+        'Angry': 'rock energetic aggressive',
+        'Surprised': 'exciting modern wonder',
+        'Neutral': 'lofi chill background'
     }
     
-    query = mapping.get(emotion, 'interesting reads')
-    # Use URL encoding to ensure special characters don't break the call
-    url = f"https://www.googleapis.com/books/v1/volumes?q={query.replace(' ', '+')}&maxResults=3&orderBy=relevance&langRestrict=en"
+    try:
+        # Deezer search for the emotion + 'hits' to get popular modern music
+        search_query = f"{emotion} hits"
+        response = requests.get(f"https://api.deezer.com/search?q={search_query}&limit=5", timeout=5)
+        if response.status_code == 200:
+            data = response.json().get('data', [])
+            tracks = []
+            for track in data:
+                title = track['title']
+                artist = track['artist']['name']
+                # YouTube search link for convenience
+                yt_link = f"https://www.youtube.com/results?search_query={title.replace(' ', '+')}+{artist.replace(' ', '+')}"
+                tracks.append({
+                    'title': title,
+                    'artist': artist,
+                    'preview': track.get('preview', ''),
+                    'yt_link': yt_link
+                })
+            return tracks if tracks else ["Walking on Sunshine - Katrina & The Waves"]
+    except:
+        pass
+    
+    # Fallback if API fails
+    return [{'title': 'Vibe Check', 'artist': 'Mood Diary', 'yt_link': 'https://www.youtube.com'}]
+
+def get_inspirational_quote(emotion):
+    """Fetch a mood-appropriate quote from ZenQuotes API or fallback."""
+    try:
+        # ZenQuotes has a 'random' endpoint, but we can filter by keyword if we had a key
+        # For free tier, we get a random quote and check if it fits or just use it
+        response = requests.get("https://zenquotes.io/api/random", timeout=5)
+        if response.status_code == 200:
+            data = response.json()[0]
+            return f"{data['q']} — {data['a']}"
+    except:
+        pass
+    
+    # Fallback quotes if API fails
+    fallbacks = {
+        'Happy': "Happiness is not something ready-made. It comes from your own actions. — Dalai Lama",
+        'Sad': "The greatest glory in living lies not in never falling, but in rising every time we fall. — Nelson Mandela",
+        'Angry': "For every minute you are angry you lose sixty seconds of happiness. — Ralph Waldo Emerson",
+        'Surprised': "The important thing is not to stop questioning. Curiosity has its own reason for existing. — Albert Einstein",
+        'Fear': "Courage is not the absence of fear, but rather the assessment that something else is more important than fear. — Franklin D. Roosevelt",
+        'Neutral': "Peace comes from within. Do not seek it without. — Buddha"
+    }
+    return fallbacks.get(emotion, "Believe you can and you're halfway there.")
+
+# Fallback books in case API quota is exceeded
+FALLBACK_BOOKS = {
+    'Happy': [
+        {
+            'title': 'The Secret Garden (Full Read)',
+            'authors': ['Frances Hodgson Burnett'],
+            'page_count': 'Full Book',
+            'description': 'A beautiful story of healing, joy, and the magic of nature.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/918s+Yp9VHL._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/17396',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/17396'
+        },
+        {
+            'title': 'The Enchanted April (Full Read)',
+            'authors': ['Elizabeth von Arnim'],
+            'page_count': 'Full Book',
+            'description': 'A joyful tale of four women who find happiness and rejuvenation in Italy.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51H-v0yZp8L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/16380',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/16380'
+        },
+        {
+            'title': 'Pollyanna (Full Read)',
+            'authors': ['Eleanor H. Porter'],
+            'page_count': 'Full Book',
+            'description': 'The classic story of a girl who plays the "Glad Game" to find happiness everywhere.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/41m9v6+m+XL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/1450',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/1450'
+        },
+        {
+            'title': 'A Room with a View (Full Read)',
+            'authors': ['E.M. Forster'],
+            'page_count': 'Full Book',
+            'description': 'A charming and optimistic story about love and breaking social conventions.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/418Cg1lU4YL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/2641',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/2641'
+        },
+        {
+            'title': 'Pride and Prejudice (Full Read)',
+            'authors': ['Jane Austen'],
+            'page_count': 'Full Book',
+            'description': 'A wit-filled classic that brings immense joy through its characters and romance.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/81I-u0X86XL._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/1342',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/1342'
+        }
+    ],
+    'Sad': [
+        {
+            'title': 'The Blue Castle (Full Read)',
+            'authors': ['L.M. Montgomery'],
+            'page_count': 'Full Book',
+            'description': 'A beautiful story about finding courage and happiness in the face of sadness.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/719S98m6S6L._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/67979',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/67979'
+        },
+        {
+            'title': 'A Christmas Carol (Full Read)',
+            'authors': ['Charles Dickens'],
+            'page_count': 'Full Book',
+            'description': 'A timeless tale of redemption and finding hope after a long period of sadness.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51H-v0yZp8L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/46',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/46'
+        },
+        {
+            'title': 'The Story of My Life (Full Read)',
+            'authors': ['Helen Keller'],
+            'page_count': 'Full Book',
+            'description': 'The inspiring autobiography of overcoming isolation and sadness.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/71p2mO0k2HL._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/2397',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/2397'
+        },
+        {
+            'title': 'Heidi (Full Read)',
+            'authors': ['Johanna Spyri'],
+            'page_count': 'Full Book',
+            'description': 'A heartwarming story that brings comfort and joy in times of sadness.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51p6y-f+K5L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/1448',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/1448'
+        },
+        {
+            'title': 'Silas Marner (Full Read)',
+            'authors': ['George Eliot'],
+            'page_count': 'Full Book',
+            'description': 'A profound tale of finding love and redemption after deep emotional loss.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/418Cg1lU4YL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/550',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/550'
+        }
+    ],
+    'Angry': [
+        {
+            'title': 'Anger: Wisdom for Cooling the Flames',
+            'authors': ['Thich Nhat Hanh'],
+            'page_count': 224,
+            'description': 'Buddhist wisdom on transforming anger into peace and understanding.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/41-rR5X60-L._SY445_SX342_.jpg',
+            'preview_link': 'https://openlibrary.org/works/OL8534832W/Anger',
+            'purchase_link': 'https://openlibrary.org/works/OL8534832W/Anger'
+        },
+        {
+            'title': 'The Prince (Full Read)',
+            'authors': ['Niccolò Machiavelli'],
+            'page_count': 'Full Book',
+            'description': 'A classic treatise on strategy and self-mastery.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/41-rR5X60-L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/1232',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/1232'
+        },
+        {
+            'title': 'Beyond Good and Evil (Full Read)',
+            'authors': ['Friedrich Nietzsche'],
+            'page_count': 'Full Book',
+            'description': 'Exploring the origins of morality and personal strength.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/418Cg1lU4YL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/4363',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/4363'
+        },
+        {
+            'title': 'The Art of War (Full Read)',
+            'authors': ['Sun Tzu'],
+            'page_count': 'Full Book',
+            'description': 'Ancient wisdom on strategy, control, and mastering challenges.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51H-v0yZp8L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/132',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/132'
+        },
+        {
+            'title': 'The Prophet (Full Read)',
+            'authors': ['Kahlil Gibran'],
+            'page_count': 'Full Book',
+            'description': 'Poetic wisdom on finding inner peace and understanding life.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51I3yYwO6XL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/58585',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/58585'
+        },
+        {
+            'title': 'Meditation (Full Read)',
+            'authors': ['Marcus Aurelius'],
+            'page_count': 'Full Book',
+            'description': 'Stoic reflections on maintaining composure and strength.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51p6y-f+K5L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/264',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/264'
+        }
+    ],
+    'Surprised': [
+        {
+            'title': 'Blink',
+            'authors': ['Malcolm Gladwell'],
+            'page_count': 320,
+            'description': 'Exploring the power of thinking without thinking and snap judgments.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/418Cg1lU4YL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/K8Y8EAAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Blink-Power-Thinking-Without/dp/0316010669'
+        },
+        {
+            'title': 'The Power of Habit',
+            'authors': ['Charles Duhigg'],
+            'page_count': 416,
+            'description': 'Why we do what we do in life and business.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/81I-u0X86XL._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/6X8WAwAAQBAJ?hl=en&gbpv=1',
+            'purchase_link': 'https://www.amazon.com/Power-Habit-Why-What-Business/dp/081298160X'
+        },
+        {
+            'title': 'Stumbling on Happiness',
+            'authors': ['Daniel Gilbert'],
+            'page_count': 336,
+            'description': 'A fascinating look at how our brains perceive and seek happiness.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/71+v9V7B+5L._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/f_Y8EAAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Stumbling-Happiness-Daniel-Gilbert/dp/1400077427'
+        },
+        {
+            'title': 'The Tipping Point',
+            'authors': ['Malcolm Gladwell'],
+            'page_count': 304,
+            'description': 'How little things can make a big difference.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/41-rR5X60-L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/7X8WAwAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Tipping-Point-Little-Things-Difference/dp/0316346624'
+        },
+        {
+            'title': 'Thinking, Fast and Slow',
+            'authors': ['Daniel Kahneman'],
+            'page_count': 499,
+            'description': 'Explaining the two systems that drive the way we think.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/418Cg1lU4YL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/6X8WAwAAQBAJ?hl=en&gbpv=1',
+            'purchase_link': 'https://www.amazon.com/Thinking-Fast-Slow-Daniel-Kahneman/dp/0374533555'
+        },
+        {
+            'title': 'Outliers',
+            'authors': ['Malcolm Gladwell'],
+            'page_count': 304,
+            'description': 'The story of success and what makes high-achievers different.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/719S98m6S6L._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/7X8WAwAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Outliers-Story-Success-Malcolm-Gladwell/dp/0316017930'
+        }
+    ],
+    'Fear': [
+        {
+            'title': 'Feel the Fear and Do It Anyway',
+            'authors': ['Susan Jeffers'],
+            'page_count': 240,
+            'description': 'Dynamic techniques for turning fear into power and action.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51I3yYwO6XL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/1Rp-YG9aoP4C?hl=en&gbpv=1',
+            'purchase_link': 'https://www.amazon.com/s?k=Feel+the+Fear+and+Do+It+Anyway'
+        },
+        {
+            'title': 'Daring Greatly',
+            'authors': ['Brené Brown'],
+            'page_count': 320,
+            'description': 'How the courage to be vulnerable transforms the way we live, love, parent, and lead.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/81I-u0X86XL._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/6X8WAwAAQBAJ?hl=en&gbpv=1',
+            'purchase_link': 'https://www.amazon.com/Daring-Greatly-Courage-Vulnerable-Transforms/dp/1592408419'
+        },
+        {
+            'title': 'The Art of War (Free Ebook)',
+            'authors': ['Sun Tzu'],
+            'page_count': 100,
+            'description': 'Classic strategy on overcoming fear and managing conflict.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/51p6y-f+K5L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.gutenberg.org/ebooks/132',
+            'purchase_link': 'https://www.gutenberg.org/ebooks/132'
+        },
+        {
+            'title': 'Man\'s Search for Meaning',
+            'authors': ['Viktor Frankl'],
+            'page_count': 165,
+            'description': 'A psychologist\'s memoir of survival in concentration camps and his theory of logotherapy.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/81I-u0X86XL._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/zF8WAwAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Mans-Search-Meaning-Viktor-Frankl/dp/080701429X'
+        },
+        {
+            'title': 'The Gift of Fear',
+            'authors': ['Gavin de Becker'],
+            'page_count': 416,
+            'description': 'Survival signals that protect us from violence.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/41-rR5X60-L._SY445_SX342_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/7X8WAwAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Gift-Fear-Survival-Signals-Violence/dp/0440226198'
+        }
+    ],
+    'Neutral': [
+        {
+            'title': 'The Power of Now',
+            'authors': ['Eckhart Tolle'],
+            'page_count': 236,
+            'description': 'A guide to spiritual enlightenment through living in the present moment.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/41m9v6+m+XL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/MeY8EAAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Power-Now-Guide-Spiritual-Enlightenment/dp/1577314808'
+        },
+        {
+            'title': 'Atomic Habits',
+            'authors': ['James Clear'],
+            'page_count': 320,
+            'description': 'An easy & proven way to build good habits & break bad ones.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/81I-u0X86XL._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/6X8WAwAAQBAJ?hl=en&gbpv=1',
+            'purchase_link': 'https://www.jamesclear.com/atomic-habits'
+        },
+        {
+            'title': 'The Alchemist',
+            'authors': ['Paulo Coelho'],
+            'page_count': 208,
+            'description': 'A mystical story about following your dreams and listening to your heart.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/71+v9V7B+5L._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/f-Y8EAAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Alchemist-Paulo-Coelho/dp/0062315005'
+        },
+        {
+            'title': 'Sapiens: A Brief History of Humankind',
+            'authors': ['Yuval Noah Harari'],
+            'page_count': 443,
+            'description': 'Exploring the history of our species from the dawn of time to the present.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/418Cg1lU4YL._SY445_SX342_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/6X8WAwAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Sapiens-Humankind-Yuval-Noah-Harari/dp/0062316095'
+        },
+        {
+            'title': 'The 7 Habits of Highly Effective People',
+            'authors': ['Stephen Covey'],
+            'page_count': 381,
+            'description': 'A principle-centered approach for solving personal and professional problems.',
+            'thumbnail': 'https://m.media-amazon.com/images/I/719S98m6S6L._AC_UF1000,1000_QL80_.jpg',
+            'preview_link': 'https://www.google.com/books/edition/_/7X8WAwAAQBAJ?hl=en',
+            'purchase_link': 'https://www.amazon.com/Habits-Highly-Effective-People-Powerful/dp/0743272455'
+        }
+    ]
+}
+
+def get_gutenberg_books(emotion):
+    """Fetch 100% free full-text books from Project Gutenberg via GutenDex."""
+    mapping = {
+        'Happy': 'joy',
+        'Sad': 'resilience',
+        'Angry': 'peace',
+        'Surprised': 'wonder',
+        'Fear': 'courage',
+        'Neutral': 'wisdom'
+    }
+    query = mapping.get(emotion, 'inspiration')
+    url = f"https://gutendex.com/books/?search={query}&languages=en"
     
     try:
-        response = requests.get(url, timeout=7) # Increased timeout
+        response = requests.get(url, timeout=7)
+        if response.status_code == 200:
+            results = response.json().get('results', [])
+            books = []
+            for item in results[:3]:
+                # Gutenberg books are always free and full-text
+                title = item.get('title', 'Classic Work')
+                authors = [a.get('name', 'Classic Author') for a in item.get('authors', [])]
+                
+                # Gutenberg formats often include a direct 'text/html' link for reading
+                formats = item.get('formats', {})
+                read_link = formats.get('text/html') or formats.get('application/epub+zip') or f"https://www.gutenberg.org/ebooks/{item.get('id')}"
+                
+                books.append({
+                    'title': f"{title} (Free Classic)",
+                    'authors': authors,
+                    'page_count': 'Full Book',
+                    'description': f"A 100% free, full-text classic on {query} from Project Gutenberg.",
+                    'thumbnail': formats.get('image/jpeg', 'https://via.placeholder.com/128x192?text=Gutenberg'),
+                    'preview_link': read_link,
+                    'purchase_link': read_link # It's free!
+                })
+            return books
+    except:
+        return []
+    return []
+
+def get_dbooks_books(emotion):
+    """Fetch modern free books from DBooks API."""
+    mapping = {
+        'Happy': 'inspiration',
+        'Sad': 'comforting+stories',
+        'Angry': 'peace',
+        'Surprised': 'discovery',
+        'Fear': 'courage',
+        'Neutral': 'philosophy'
+    }
+    query = mapping.get(emotion, 'inspiration')
+    url = f"https://www.dbooks.org/api/search/{query}"
+    
+    try:
+        response = requests.get(url, timeout=5)
         if response.status_code == 200:
             data = response.json()
-            books_data = data.get('items', [])
-            
-            if not books_data:
-                # Fallback query if no results
-                url = f"https://www.googleapis.com/books/v1/volumes?q={emotion}+books&maxResults=3"
-                response = requests.get(url, timeout=7)
-                books_data = response.json().get('items', [])
-
-            recommendations = []
-            for item in books_data:
-                info = item.get('volumeInfo', {})
-                # Ensure all required fields exist
-                recommendations.append({
-                    'title': info.get('title', 'Recommended Title').replace('"', "'"),
-                    'authors': info.get('authors', ['Unknown Author']),
-                    'description': (info.get('description', 'A profound look at human emotions and resilience.')[:150] + '...') if info.get('description') else 'Finding light in emotions through literature.',
-                    'thumbnail': info.get('imageLinks', {}).get('thumbnail', 'https://via.placeholder.com/128x192?text=Mood+Book'),
-                    'preview_link': info.get('previewLink', '#'),
-                    'purchase_link': info.get('infoLink', '#')
-                })
-            return recommendations
-    except Exception as e:
-        import logging
-        logger = logging.getLogger(__name__)
-        logger.error(f"Book detection error for {emotion}: {str(e)}")
-        
+            if data.get('status') == 'ok':
+                results = data.get('books', [])
+                books = []
+                for item in results[:3]:
+                    books.append({
+                        'title': f"{item.get('title')} (DBooks)",
+                        'authors': [item.get('authors', 'Modern Author')],
+                        'page_count': 'Full Read',
+                        'description': item.get('subtitle') or f"A modern free-to-read book on {query}.",
+                        'thumbnail': item.get('image', 'https://via.placeholder.com/128x192?text=DBooks'),
+                        'preview_link': item.get('url'),
+                        'purchase_link': item.get('url')
+                    })
+                return books
+    except:
+        return []
     return []
+
+def get_open_library_books(emotion):
+    """Fetch free-to-read books from Open Library."""
+    mapping = {
+        'Happy': 'happiness',
+        'Sad': 'healing',
+        'Angry': 'calm',
+        'Surprised': 'adventure',
+        'Fear': 'bravery',
+        'Neutral': 'meditation'
+    }
+    query = mapping.get(emotion, 'inspiration')
+    url = f"https://openlibrary.org/search.json?q={query}&limit=3&languages=eng"
+    
+    try:
+        response = requests.get(url, timeout=5)
+        if response.status_code == 200:
+            docs = response.json().get('docs', [])
+            books = []
+            for doc in docs[:3]:
+                title = doc.get('title', 'Unknown Title')
+                authors = doc.get('author_name', ['Unknown Author'])
+                cover_id = doc.get('cover_i')
+                key = doc.get('key', '')
+                
+                books.append({
+                    'title': f"{title} (Free Read)",
+                    'authors': authors,
+                    'page_count': doc.get('number_of_pages_median', 'N/A'),
+                    'description': f"A free-to-read archived book from the Open Library collection.",
+                    'thumbnail': f"https://covers.openlibrary.org/b/id/{cover_id}-M.jpg" if cover_id else 'https://via.placeholder.com/128x192?text=Open+Library',
+                    'preview_link': f"https://openlibrary.org{key}",
+                    'purchase_link': f"https://openlibrary.org{key}"
+                })
+            return books
+    except:
+        return []
+    return []
+
+def get_book_recommendations(emotion):
+    # Check cache first for instant response
+    cache_key = f"book_recs_{emotion}"
+    cached_recs = cache.get(cache_key)
+    if cached_recs:
+        return cached_recs
+
+    recommendations = []
+    
+    # Use ThreadPoolExecutor to fetch from all 3 sources in parallel (MUCH FASTER)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        # Submit all tasks
+        future_dbooks = executor.submit(get_dbooks_books, emotion)
+        future_gutenberg = executor.submit(get_gutenberg_books, emotion)
+        future_openlib = executor.submit(get_open_library_books, emotion)
+        
+        # Collect results as they come in
+        try:
+            recommendations.extend(future_dbooks.result())
+            recommendations.extend(future_gutenberg.result())
+            recommendations.extend(future_openlib.result())
+        except Exception as e:
+            print(f"Error fetching recommendations: {e}")
+
+    # Final Fallback if APIs fail or are slow
+    if not recommendations:
+        final_recs = FALLBACK_BOOKS.get(emotion, [])
+    else:
+        final_recs = recommendations[:6]
+        
+    # Store in cache for 1 hour
+    cache.set(cache_key, final_recs, 3600)
+    return final_recs
 
 def home(request):
     if request.user.is_authenticated:
@@ -251,60 +726,72 @@ def process_facial_expression(request):
                 if len(faces) == 0:
                     return JsonResponse({'status': 'error', 'message': 'No face detected. Please ensure you are in a well-lit area.'})
             
-            # --- REAL AI EMOTION DETECTION ---
-            model_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'models', 'emotion-ferplus-8.onnx')
-            
-            if os.path.exists(model_path):
+            # --- Improved AI Emotion Detection ---
+            if EMOTION_NET is not None:
                 try:
-                    # Get the largest face if multiple detected
-                    largest_face = max(faces, key=lambda f: f[2] * f[3])
-                    (x, y, w, h) = largest_face
+                    # Get the most 'central' face or largest
+                    gray_h, gray_w = gray.shape
+                    center_y, center_x = gray_h // 2, gray_w // 2
                     
-                    # Add a small padding to the face crop (helps with edge cases)
-                    padding_w = int(w * 0.1)
-                    padding_h = int(h * 0.1)
+                    def dist_to_center(f):
+                        fx, fy, fw, fh = f
+                        return ((fx + fw/2) - center_x)**2 + ((fy + fh/2) - center_y)**2
+                    
+                    target_face = min(faces, key=dist_to_center)
+                    (x, y, w, h) = target_face
+                    
+                    # More generous padding for better expression context
+                    padding_w = int(w * 0.15)
+                    padding_h = int(h * 0.15)
                     y1, y2 = max(0, y - padding_h), min(gray.shape[0], y + h + padding_h)
                     x1, x2 = max(0, x - padding_w), min(gray.shape[1], x + w + padding_w)
                     
                     roi_gray = gray[y1:y2, x1:x2]
                     
-                    # --- Improved Preprocessing ---
-                    # 1. CLAHE (Contrast Limited Adaptive Histogram Equalization)
-                    # This is much better than global equalization for facial features
-                    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                    # --- Advanced Preprocessing ---
+                    # 1. Contrast Stretching + CLAHE
+                    roi_gray = cv2.normalize(roi_gray, None, 0, 255, cv2.NORM_MINMAX)
+                    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
                     roi_gray = clahe.apply(roi_gray)
                     
-                    # 2. Resizing with INTER_CUBIC for better interpolation
+                    # 2. Resizing with better interpolation
                     roi_gray = cv2.resize(roi_gray, (64, 64), interpolation=cv2.INTER_CUBIC)
                     
-                    # 3. Model Inference (emotion-ferplus-8)
+                    # 3. Model Inference
                     blob = cv2.dnn.blobFromImage(roi_gray, 1.0, (64, 64), (0,))
+                    EMOTION_NET.setInput(blob)
+                    output = EMOTION_NET.forward()
                     
-                    # Optimizing: Load model globally or cache it to improve performance
-                    # For now, keeping it here but ensuring it's efficient
-                    net = cv2.dnn.readNetFromONNX(model_path)
-                    net.setInput(blob)
-                    output = net.forward()
+                    # Apply Softmax to get probabilities (confidence)
+                    exp_scores = np.exp(output[0] - np.max(output[0]))
+                    probs = exp_scores / exp_scores.sum()
+                    confidence = np.max(probs)
                     
-                    # Map result (0: neutral, 1: happiness, 2: surprise, 3: sadness, 4: anger, 5: disgust, 6: fear, 7: contempt)
-                    # FERPlus mapping is more nuanced, we map to our simplified categories
+                    # Map result
                     label_map = {
                         0: 'Neutral', 1: 'Happy', 2: 'Surprised', 3: 'Sad', 
                         4: 'Angry', 5: 'Angry', 6: 'Fear', 7: 'Neutral'
                     }
-                    selected_emotion = label_map.get(np.argmax(output[0]), 'Neutral')
                     
+                    raw_index = np.argmax(output[0])
+                    # Only accept if confidence is reasonable, otherwise fallback to Neutral
+                    if confidence > 0.35:
+                        selected_emotion = label_map.get(raw_index, 'Neutral')
+                    else:
+                        selected_emotion = 'Neutral'
+                        
                 except Exception as detect_error:
-                    print(f"Deep learning inference error: {detect_error}")
-                    selected_emotion = random.choice(emotions) if 'emotions' in locals() else 'Neutral'
+                    print(f"Inference error: {detect_error}")
+                    selected_emotion = 'Neutral'
             else:
-                selected_emotion = random.choice(emotions) if 'emotions' in locals() else 'Neutral'
+                selected_emotion = 'Neutral'
             
             # Generate diary entry and suggestion
             mood_data = DIARY_TEMPLATES.get(selected_emotion)
             diary_text = random.choice(mood_data['entries'])
-            suggestion = random.choice(mood_data['suggestions'])
-            recommended_music = random.choice(MUSIC_RECOMMENDATIONS.get(selected_emotion, ["Default Vibes"]))
+            inspirational_quote = get_inspirational_quote(selected_emotion)
+            recommended_music_list = get_music_recommendations(selected_emotion)
+            recommended_music = random.choice(recommended_music_list)
             recommended_books = get_book_recommendations(selected_emotion)
             
             from django.core.files.base import ContentFile
@@ -314,7 +801,7 @@ def process_facial_expression(request):
                 emotion=selected_emotion,
                 mood_type='FACIAL',
                 diary_text=diary_text,
-                suggestion=suggestion,
+                suggestion=inspirational_quote, # Using dynamic quote as suggestion
                 recommended_music=recommended_music,
                 recommended_books=recommended_books
             )
@@ -325,7 +812,7 @@ def process_facial_expression(request):
                 'status': 'success',
                 'emotion': selected_emotion,
                 'diary_text': diary_text,
-                'suggestion': suggestion,
+                'suggestion': inspirational_quote,
                 'recommended_music': recommended_music,
                 'recommended_books': recommended_books,
                 'entry_id': entry.id
@@ -350,15 +837,17 @@ def save_emoji_mood(request):
             mood_data = DIARY_TEMPLATES.get(emotion)
             diary_text = random.choice(mood_data['entries'])
             suggestion = random.choice(mood_data['suggestions'])
-            recommended_music = random.choice(MUSIC_RECOMMENDATIONS.get(emotion, ["Default Vibes"]))
+            recommended_music_list = get_music_recommendations(emotion)
+            recommended_music = random.choice(recommended_music_list)
             recommended_books = get_book_recommendations(emotion)
+            inspirational_quote = get_inspirational_quote(emotion)
             
             entry = MoodEntry.objects.create(
                 user=request.user,
                 emotion=emotion,
                 mood_type='EMOJI',
                 diary_text=diary_text,
-                suggestion=suggestion,
+                suggestion=inspirational_quote,
                 recommended_music=recommended_music,
                 recommended_books=recommended_books
             )
@@ -367,7 +856,7 @@ def save_emoji_mood(request):
                 'status': 'success',
                 'emotion': emotion,
                 'diary_text': diary_text,
-                'suggestion': suggestion,
+                'suggestion': inspirational_quote,
                 'recommended_music': recommended_music,
                 'recommended_books': recommended_books,
                 'entry_id': entry.id
@@ -377,6 +866,43 @@ def save_emoji_mood(request):
             
     return JsonResponse({'status': 'error', 'message': 'Invalid request'})
             
+@login_required
+@csrf_exempt
+def live_detect_emotion(request):
+    """Lightweight endpoint for real-time visual feedback."""
+    if request.method == 'POST':
+        try:
+            data = json.loads(request.body)
+            image_data = data.get('image', '').split(',')[1]
+            img_bytes = base64.b64decode(image_data)
+            nparr = np.frombuffer(img_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            faces = FACE_CASCADE.detectMultiScale(gray, 1.1, 5)
+            
+            if len(faces) == 0 or EMOTION_NET is None:
+                return JsonResponse({'status': 'none'})
+                
+            largest_face = max(faces, key=lambda f: f[2] * f[3])
+            (x, y, w, h) = largest_face
+            roi_gray = gray[y:y+h, x:x+w]
+            roi_gray = cv2.resize(roi_gray, (64, 64), interpolation=cv2.INTER_AREA)
+            
+            blob = cv2.dnn.blobFromImage(roi_gray, 1.0, (64, 64), (0,))
+            EMOTION_NET.setInput(blob)
+            output = EMOTION_NET.forward()
+            
+            label_map = {
+                0: 'Neutral', 1: 'Happy', 2: 'Surprised', 3: 'Sad', 
+                4: 'Angry', 5: 'Angry', 6: 'Fear', 7: 'Neutral'
+            }
+            emotion = label_map.get(np.argmax(output[0]), 'Neutral')
+            return JsonResponse({'status': 'success', 'emotion': emotion})
+        except:
+            return JsonResponse({'status': 'error'})
+    return JsonResponse({'status': 'error'})
+
 @login_required
 def export_csv(request):
     import csv
